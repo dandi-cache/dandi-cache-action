@@ -583,3 +583,49 @@ def test_files_nearing_the_size_limit_send_their_own_notification() -> None:
     for output in ("steps.run.outputs.size-warnings", "steps.run.outputs.dist-size-warnings"):
         assert f"{output} != ''" in notify["if"]
         assert output in notify["with"]["body"]
+
+
+_ARCHIVE_STEP_NAME = "Name the archive for the notifications"
+_MAIL_ACTIONS = ["action.yml", "build-and-publish-image/action.yml"]
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize(
+    ("cache_toml", "label"),
+    [
+        pytest.param('[cache]\nname = "example"\narchive = "ember"\n', "EMBER", id="ember"),
+        pytest.param('[cache]\nname = "example"\narchive = "dandi"\n', "DANDI", id="dandi"),
+        pytest.param('[cache]\nname = "example"\n', "DANDI", id="unnamed-is-dandi"),
+        pytest.param(None, "DANDI", id="no-checkout"),
+        pytest.param("[cache\n", "DANDI", id="unreadable"),
+        pytest.param('[cache]\narchive = "x\\nInjected"\n', "DANDI", id="not-a-name"),
+    ],
+)
+@pytest.mark.parametrize("action", _MAIL_ACTIONS)
+def test_notifications_name_the_archive_the_cache_describes(
+    tmp_path: pathlib.Path, cache_toml: str | None, label: str, action: str
+) -> None:
+    """Caches of EMBER run these actions too, so their mail says EMBER, and anything unclear says DANDI."""
+    if cache_toml is not None:
+        (tmp_path / "cache.toml").write_text(cache_toml)
+
+    _, output = _run_step(_ARCHIVE_STEP_NAME, tmp_path, {"CACHE_TOML": str(tmp_path / "cache.toml")}, action=action)
+
+    assert output == f"label={label}\n"
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("action", _MAIL_ACTIONS)
+def test_every_notification_follows_the_archive(action: str) -> None:
+    """No mail hard-codes DANDI, and the step naming the archive runs before any of them."""
+    steps = yaml.safe_load((_REPOSITORY_ROOT / action).read_text(encoding="utf-8"))["runs"]["steps"]
+    names = [step.get("name") for step in steps]
+    mails = [step for step in steps if step.get("uses", "").startswith("dawidd6/action-send-mail@")]
+
+    assert mails
+    assert _update_step(_ARCHIVE_STEP_NAME, action)["if"].startswith("${{ always() && inputs.mail-username != ''")
+    for mail in mails:
+        assert names.index(mail["name"]) > names.index(_ARCHIVE_STEP_NAME)
+        for field in ("subject", "from", "body"):
+            assert "DANDI Cache" not in mail["with"][field], (mail["name"], field)
+        assert "steps.archive.outputs.label" in mail["with"]["subject"]

@@ -64,6 +64,9 @@ It outputs `ran`: `true` when the update ran, `false` when it was skipped as alr
 
 A cache with a second entry point adds a second job passing `operation:`.
 
+The notifications name the archive the cache describes, `EMBER Cache` for one whose `cache.toml` sets `archive = "ember"`, and `DANDI Cache` otherwise.
+The image build's failure notification does the same.
+
 ### Runs follow each other while a backlog remains
 
 GitHub delays and drops scheduled runs under load, so a cache with a backlog used to sit idle for hours between runs whatever its cron asked for.

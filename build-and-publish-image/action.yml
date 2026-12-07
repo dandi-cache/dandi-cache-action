@@ -151,6 +151,27 @@ runs:
           docker push "${TAG}"
         done
 
+    # The mail names the archive the cache describes, since caches of EMBER run this action too.
+    # It reads `cache.archive` the way dandi-cache-utils does, and falls back to DANDI whenever it
+    # cannot, so a run that failed before the checkout still sends its notification.
+    - name: Name the archive for the notifications
+      id: archive
+      if: ${{ always() && inputs.mail-username != '' }}
+      shell: bash
+      env:
+        CACHE_TOML: ${{ github.workspace }}/cache.toml
+      run: |
+        LABEL=$(python3 -c '
+        import re, sys, tomllib
+        try:
+            with open(sys.argv[1], "rb") as file:
+                name = tomllib.load(file).get("cache", {}).get("archive", "dandi")
+        except Exception:
+            name = "dandi"
+        print(name.upper() if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9-]*", name) else "DANDI")
+        ' "${CACHE_TOML}" 2>/dev/null) || LABEL=""
+        echo "label=${LABEL:-DANDI}" >> "$GITHUB_OUTPUT"
+
     - name: Notify on failure
       if: ${{ failure() && inputs.mail-username != '' }}
       uses: dawidd6/action-send-mail@v18
@@ -159,7 +180,7 @@ runs:
         server_port: 465
         username: ${{ inputs.mail-username }}
         password: ${{ inputs.mail-password }}
-        subject: "CI Failure: DANDI Cache: ${{ github.event.repository.name }} container build"
+        subject: "CI Failure: ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.event.repository.name }} container build"
         to: ${{ inputs.notify-to }}
-        from: DANDI Cache <dandi-cache@users.noreply.github.com>
-        body: "Please check the latest container build of the DANDI Cache: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        from: ${{ steps.archive.outputs.label || 'DANDI' }} Cache <dandi-cache@users.noreply.github.com>
+        body: "Please check the latest container build of the ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

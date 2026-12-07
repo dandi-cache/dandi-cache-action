@@ -366,6 +366,27 @@ runs:
           echo "::warning::Could not queue keep-alive.yml; the schedule will start the next run instead."
         fi
 
+    # The mail names the archive the cache describes, since caches of EMBER run this action too.
+    # It reads `cache.archive` the way dandi-cache-utils does, and falls back to DANDI whenever it
+    # cannot, so a run that failed before the checkout still sends its notification.
+    - name: Name the archive for the notifications
+      id: archive
+      if: ${{ always() && inputs.mail-username != '' }}
+      shell: bash
+      env:
+        CACHE_TOML: ${{ github.workspace }}/cache.toml
+      run: |
+        LABEL=$(python3 -c '
+        import re, sys, tomllib
+        try:
+            with open(sys.argv[1], "rb") as file:
+                name = tomllib.load(file).get("cache", {}).get("archive", "dandi")
+        except Exception:
+            name = "dandi"
+        print(name.upper() if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9-]*", name) else "DANDI")
+        ' "${CACHE_TOML}" 2>/dev/null) || LABEL=""
+        echo "label=${LABEL:-DANDI}" >> "$GITHUB_OUTPUT"
+
     # GitHub refuses a push carrying any file over 100 MiB, after the whole run's work is done. The
     # pipeline checks what it is about to push, and reports every file past 80% of that limit as
     # these two outputs, so the warning arrives while the run still succeeds and there is room to
@@ -379,9 +400,9 @@ runs:
         server_port: 465
         username: ${{ inputs.mail-username }}
         password: ${{ inputs.mail-password }}
-        subject: "Size warning: DANDI Cache: ${{ github.event.repository.name }} has files nearing GitHub's 100 MiB limit"
+        subject: "Size warning: ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.event.repository.name }} has files nearing GitHub's 100 MiB limit"
         to: ${{ inputs.notify-to }}
-        from: DANDI Cache <dandi-cache@users.noreply.github.com>
+        from: ${{ steps.archive.outputs.label || 'DANDI' }} Cache <dandi-cache@users.noreply.github.com>
         body: |
           ${{ steps.run.outputs.size-warnings }}${{ steps.run.outputs.dist-size-warnings }}
           Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -397,7 +418,7 @@ runs:
         server_port: 465
         username: ${{ inputs.mail-username }}
         password: ${{ inputs.mail-password }}
-        subject: "CI Failure: DANDI Cache: ${{ github.event.repository.name }} (${{ inputs.operation }})"
+        subject: "CI Failure: ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.event.repository.name }} (${{ inputs.operation }})"
         to: ${{ inputs.notify-to }}
-        from: DANDI Cache <dandi-cache@users.noreply.github.com>
-        body: "Please check the latest run of the DANDI Cache ${{ inputs.operation }}: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        from: ${{ steps.archive.outputs.label || 'DANDI' }} Cache <dandi-cache@users.noreply.github.com>
+        body: "Please check the latest run of the ${{ steps.archive.outputs.label || 'DANDI' }} Cache ${{ inputs.operation }}: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
