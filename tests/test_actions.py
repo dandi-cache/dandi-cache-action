@@ -28,7 +28,7 @@ def test_version_file_names_a_single_integer_tag() -> None:
 def test_actions_are_discovered() -> None:
     action_names = [path.parent.name if path.parent != _REPOSITORY_ROOT else "." for path in _ACTION_PATHS]
 
-    assert action_names == [".", "build-and-publish-image"]
+    assert action_names == [".", "build-and-publish-image", "queue-update"]
 
 
 @pytest.mark.ai_generated
@@ -96,29 +96,38 @@ def test_the_image_is_pushed_only_after_every_check() -> None:
     assert pushes[0] > max(checks)
 
 
-def _update_step(name: str) -> str:
-    action = yaml.safe_load((_REPOSITORY_ROOT / "action.yml").read_text(encoding="utf-8"))
+def _update_step(name: str, action: str = "action.yml") -> str:
+    action = yaml.safe_load((_REPOSITORY_ROOT / action).read_text(encoding="utf-8"))
     return next(step for step in action["runs"]["steps"] if step.get("name") == name)
 
 
 _CHAIN_STEP_NAME = "Queue the next run while a backlog remains"
 _GATE_STEP_NAME = "Skip if a run started since this one was triggered has already succeeded"
+_KEEP_ALIVE_STEP_NAME = "Queue a keep-alive run when nothing else will start the next update"
+_QUEUE_UPDATE_ACTION = "queue-update/action.yml"
+_QUEUE_UPDATE_STEP_NAME = "Dispatch the update unless a run is already waiting"
 
 #: A stand-in for `gh`: canned JSON per subcommand, filtered through `jq` the way `gh --jq` does, and
 #: a record of every `workflow run` it was asked to make.
 _STUB_GH = """#!/bin/bash
 jq_expression=""; previous=""
 for argument in "$@"; do [ "$previous" = "--jq" ] && jq_expression="$argument"; previous="$argument"; done
+answer_or_fail() { [ -n "$1" ] || exit 1; echo "$1" | jq -r "$jq_expression"; }
 case "$*" in
   "run view"*) echo "{\\"createdAt\\":\\"$STUB_CREATED\\"}" | jq -r "$jq_expression";;
   "run list"*"--status success"*) echo "$STUB_SUCCESSES" | jq -r "$jq_expression";;
+  "run list"*"keep-alive.yml"*) answer_or_fail "$STUB_KEEP_ALIVE_RUNS";;
   "run list"*) echo "$STUB_RUNS" | jq -r "$jq_expression";;
+  "api repos/"*"/actions/runs"*) echo "{\\"workflow_runs\\": $STUB_RUNS}" | jq -r "$jq_expression";;
+  "api repos/"*"/environments/"*) answer_or_fail "$STUB_ENVIRONMENT";;
   "workflow run"*) echo "$*" >> "$STUB_CALLS"; exit "${STUB_DISPATCH_EXIT:-0}";;
 esac
 """
 
 
-def _run_step(step_name: str, tmp_path: pathlib.Path, environment: dict) -> tuple[str, str]:
+def _run_step(
+    step_name: str, tmp_path: pathlib.Path, environment: dict, *, action: str = "action.yml", expect_exit: int = 0
+) -> tuple[str, str]:
     """Run one step's script the way a composite action does, against the stub `gh`."""
     import os
     import shutil
@@ -127,7 +136,7 @@ def _run_step(step_name: str, tmp_path: pathlib.Path, environment: dict) -> tupl
     if shutil.which("jq") is None or shutil.which("bash") is None:
         pytest.skip("needs bash and jq")
     script = (
-        _update_step(step_name)["run"]
+        _update_step(step_name, action)["run"]
         .replace("${{ github.repository }}", "dandi-cache/example")
         .replace("${{ github.run_id }}", "1")
         .replace("${{ github.workflow }}", "Update")
@@ -152,7 +161,7 @@ def _run_step(step_name: str, tmp_path: pathlib.Path, environment: dict) -> tupl
         capture_output=True,
         text=True,
     )
-    assert completed.returncode == 0, completed.stderr
+    assert completed.returncode == expect_exit, completed.stderr
     return calls.read_text(), output.read_text() if output.exists() else ""
 
 
@@ -191,6 +200,14 @@ _ABANDONED_AT_TIME = (
             _batch_log(500, 120), 500, '[{"status": "in_progress"}, {"status": "pending"}]', 0, False, id="another-waiting"
         ),
         pytest.param(None, 500, "[]", 0, False, id="no-batch-log"),
+        pytest.param(
+            _batch_log(500, 120),
+            500,
+            '[{"status": "in_progress"}, {"status": "waiting", "path": ".github/workflows/keep-alive.yml"}]',
+            0,
+            True,
+            id="a-waiting-keep-alive-does-not-block-it",
+        ),
         pytest.param(_batch_log(500, 120), 500, _RUNNING, 1, True, id="dispatch-refused-is-not-a-failure"),
         pytest.param(
             _batch_log(380, 100, stop=_STOPPED_FOR_TIME.replace("of 500", "of 380")),
@@ -287,7 +304,7 @@ def test_an_update_queues_the_next_run_only_while_a_backlog_remains(
     workspace.mkdir()
     (workspace / "cache.toml").write_text("[operations.update]\n" + (f"limit = {limit}\n" if limit else ""))
 
-    calls, _ = _run_step(
+    calls, output = _run_step(
         _CHAIN_STEP_NAME,
         tmp_path,
         {
@@ -303,6 +320,10 @@ def test_an_update_queues_the_next_run_only_while_a_backlog_remains(
     assert bool(calls) is expect_dispatch
     if expect_dispatch:
         assert calls.startswith("workflow run update.yml --repo dandi-cache/example --ref main")
+    # The keep-alive stands aside whenever a next run is already coming, whether queued here or waiting.
+    assert ("next-run-queued=true" in output) is (
+        (expect_dispatch and dispatch_exit == 0) or "pending" in runs
+    )
 
 
 @pytest.mark.ai_generated
@@ -312,6 +333,126 @@ def test_only_an_update_outside_testing_chains() -> None:
     assert "inputs.operation == 'update'" in condition
     assert "inputs.testing != 'true'" in condition
     assert "steps.gate.outputs.should-run == 'true'" in condition
+
+
+def _minutes_ago(minutes: int) -> str:
+    import datetime
+
+    moment = datetime.datetime.now(tz=datetime.UTC) - datetime.timedelta(minutes=minutes)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _keep_alive_runs(status: str, minutes_ago: int) -> str:
+    return f'[{{"status": "{status}", "createdAt": "{_minutes_ago(minutes_ago)}"}}]'
+
+
+_TIMER_60 = '{"name": "keep-alive", "protection_rules": [{"type": "wait_timer", "wait_timer": 60}]}'
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize(
+    ("minutes", "environment", "keep_alive_runs", "expect_dispatch"),
+    [
+        pytest.param("60", _TIMER_60, "[]", True, id="first-keep-alive"),
+        pytest.param("60", _TIMER_60, _keep_alive_runs("completed", 66), True, id="timer-held"),
+        pytest.param("60", _TIMER_60, _keep_alive_runs("waiting", 20), False, id="one-outstanding"),
+        pytest.param("60", _TIMER_60, _keep_alive_runs("queued", 0), False, id="one-just-queued"),
+        pytest.param(
+            "60",
+            _TIMER_60.replace("60}", "120}"),
+            _keep_alive_runs("waiting", 90),
+            False,
+            id="one-outstanding-on-a-longer-timer",
+        ),
+        pytest.param("60", _TIMER_60, _keep_alive_runs("completed", 6), False, id="timer-did-not-hold"),
+        pytest.param(
+            "60",
+            '{"name": "keep-alive", "protection_rules": [{"type": "wait_timer", "wait_timer": 30}]}',
+            "[]",
+            False,
+            id="timer-shorter-than-the-interval",
+        ),
+        pytest.param("60", '{"protection_rules": []}', "[]", False, id="environment-has-no-timer"),
+        pytest.param("60", "", "[]", False, id="environment-unreadable"),
+        pytest.param("60", _TIMER_60, "", False, id="no-keep-alive-workflow"),
+        pytest.param("10", _TIMER_60, "[]", False, id="interval-too-short"),
+        pytest.param("hourly", _TIMER_60, "[]", False, id="interval-not-a-number"),
+    ],
+)
+def test_a_keep_alive_is_queued_only_when_its_timer_will_space_the_runs(
+    tmp_path: pathlib.Path, minutes: str, environment: str, keep_alive_runs: str, expect_dispatch: bool
+) -> None:
+    """One keep-alive at a time, never within the interval of the last, and only behind a real timer.
+
+    A job naming an environment that does not exist creates it with no timer, and a keep-alive with
+    no timer would dispatch the next update at once, every time.
+    """
+    calls, _ = _run_step(
+        _KEEP_ALIVE_STEP_NAME,
+        tmp_path,
+        {
+            "KEEP_ALIVE_MINUTES": minutes,
+            "STUB_ENVIRONMENT": environment,
+            "STUB_KEEP_ALIVE_RUNS": keep_alive_runs,
+        },
+    )
+    assert bool(calls) is expect_dispatch
+    if expect_dispatch:
+        assert calls.startswith("workflow run keep-alive.yml --repo dandi-cache/example --ref main")
+
+
+@pytest.mark.ai_generated
+def test_a_keep_alive_is_queued_only_when_nothing_else_will_start_the_next_update() -> None:
+    """It is opt-in, stands aside for a chained or waiting run, and never loops on a branch or a test."""
+    condition = _update_step(_KEEP_ALIVE_STEP_NAME)["if"]
+    assert "inputs.keep-alive-minutes != ''" in condition
+    assert "steps.chain.outputs.next-run-queued != 'true'" in condition
+    assert "steps.gate.outputs.should-run == 'true'" in condition
+    assert "inputs.operation == 'update'" in condition
+    assert "inputs.testing != 'true'" in condition
+    assert "github.ref_name == github.event.repository.default_branch" in condition
+    assert "always()" not in condition
+    assert "failure()" not in condition
+
+    action = yaml.safe_load((_REPOSITORY_ROOT / "action.yml").read_text(encoding="utf-8"))
+    assert action["inputs"]["keep-alive-minutes"]["default"] == ""
+    names = [step.get("name") for step in action["runs"]["steps"]]
+    assert names.index(_KEEP_ALIVE_STEP_NAME) == names.index(_CHAIN_STEP_NAME) + 1
+
+
+def _run_of(status: str, workflow: str) -> str:
+    return f'[{{"status": "{status}", "path": ".github/workflows/{workflow}"}}]'
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize(
+    ("runs", "dispatch_exit", "expect_dispatch", "expect_exit"),
+    [
+        pytest.param(_run_of("in_progress", "keep-alive.yml"), 0, True, 0, id="idle"),
+        pytest.param(_run_of("in_progress", "update.yml"), 0, True, 0, id="behind-a-running-update"),
+        pytest.param(_run_of("pending", "update.yml"), 0, False, 0, id="an-update-waiting"),
+        pytest.param(_run_of("pending", "keep-alive.yml"), 0, True, 0, id="another-keep-alive"),
+        pytest.param("[]", 1, True, 1, id="dispatch-refused-fails-the-keep-alive"),
+    ],
+)
+def test_queue_update_never_cancels_a_waiting_run(
+    tmp_path: pathlib.Path, runs: str, dispatch_exit: int, expect_dispatch: bool, expect_exit: int
+) -> None:
+    """A new pending run cancels one already waiting in its concurrency group, so none is added then."""
+    calls, _ = _run_step(
+        _QUEUE_UPDATE_STEP_NAME,
+        tmp_path,
+        {
+            "WORKFLOW_REF": "dandi-cache/example/.github/workflows/keep-alive.yml@refs/heads/main",
+            "STUB_RUNS": runs,
+            "STUB_DISPATCH_EXIT": str(dispatch_exit),
+        },
+        action=_QUEUE_UPDATE_ACTION,
+        expect_exit=expect_exit,
+    )
+    assert bool(calls) is expect_dispatch
+    if expect_dispatch:
+        assert calls.startswith("workflow run update.yml --repo dandi-cache/example --ref main")
 
 
 @pytest.mark.ai_generated
