@@ -45,6 +45,13 @@ inputs:
       leaves the next run to the schedule.
     required: false
     default: "true"
+  keep-alive-minutes:
+    description: >-
+      Start the next update about this many minutes after this one, when nothing else is queued to.
+      It needs the cache's `keep-alive.yml` workflow and a `keep-alive` environment whose wait timer
+      is at least this long. Empty, the default, leaves the next run to the schedule.
+    required: false
+    default: ""
   mail-username:
     description: "SMTP username for the failure notification. Leave empty to send no mail."
     required: false
@@ -219,9 +226,11 @@ runs:
     # Only `update` chains. A refresh re-assesses what is already recorded, so its batch is always
     # full and it would never stop. Nothing is queued if another run of this repository is already
     # waiting, since that one runs next anyway, and in a repository whose workflows share a
-    # concurrency group a new pending run would cancel it. A dispatch that fails is a warning, not
-    # a failed update: the schedule still runs the next one.
+    # concurrency group a new pending run would cancel it. A keep-alive run waiting out its timer
+    # is not one of those, since it has a concurrency group of its own. A dispatch that fails is a
+    # warning, not a failed update: the schedule still runs the next one.
     - name: Queue the next run while a backlog remains
+      id: chain
       if: ${{ steps.gate.outputs.should-run == 'true' && inputs.chain == 'true' && inputs.testing != 'true' && inputs.operation == 'update' }}
       shell: bash
       env:
@@ -278,18 +287,83 @@ runs:
           exit 0
         fi
 
-        WAITING=$(gh run list --repo "${{ github.repository }}" --limit 50 --json status \
-          --jq '[.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length')
+        WAITING=$(gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
+          --jq '[.workflow_runs[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")
+            | select((.path // "") | endswith("/keep-alive.yml") | not)] | length')
         if [ "${WAITING}" -gt 0 ]; then
           echo "${WAITING} run(s) of this repository already waiting; it runs next."
+          echo "next-run-queued=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
         WORKFLOW_FILE=$(basename "${WORKFLOW_REF%%@*}")
         if gh workflow run "${WORKFLOW_FILE}" --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"; then
           echo "Queued the next ${WORKFLOW_FILE} run: the backlog is not cleared."
+          echo "next-run-queued=true" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::Could not queue the next run; the schedule will start it instead."
+        fi
+
+    # Since 2026-12-02 GitHub has left a day and more between a cache's scheduled runs, whatever its
+    # cron says, while a dispatched run starts at once. A run cannot dispatch the next one with a
+    # delay, and a runner sleeping out the interval would hold a job slot for nothing. So this
+    # dispatches the cache's `keep-alive.yml`, whose one job references the `keep-alive`
+    # environment. That environment's wait timer holds the job, without a runner and unbilled, and
+    # the job then dispatches the next update through the `queue-update` action.
+    #
+    # It runs only when nothing else will start the next update: the chain step queued none and
+    # found none waiting. Its guards keep it from running away. Only a successful update on the
+    # default branch keeps the loop going, so a failure or a branch run ends it until the schedule
+    # or a person starts the next. At most one keep-alive is outstanding. One is never queued
+    # within `keep-alive-minutes` of the last, so a missing or shortened timer cannot make it spin,
+    # and the timer itself is checked first, because a job naming an environment that does not
+    # exist creates it with no timer at all. Every refusal is a warning and leaves the next run to
+    # the schedule.
+    - name: Queue a keep-alive run when nothing else will start the next update
+      if: ${{ steps.gate.outputs.should-run == 'true' && inputs.keep-alive-minutes != '' && inputs.testing != 'true' && inputs.operation == 'update' && steps.chain.outputs.next-run-queued != 'true' && github.ref_name == github.event.repository.default_branch }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        KEEP_ALIVE_MINUTES: ${{ inputs.keep-alive-minutes }}
+      run: |
+        if ! [[ "${KEEP_ALIVE_MINUTES}" =~ ^[0-9]+$ ]] || [ "${KEEP_ALIVE_MINUTES}" -lt 15 ]; then
+          echo "::warning::keep-alive-minutes must be a whole number of at least 15, not '${KEEP_ALIVE_MINUTES}'; leaving the next run to the schedule."
+          exit 0
+        fi
+
+        TIMER=$(gh api "repos/${{ github.repository }}/environments/keep-alive" \
+          --jq '[.protection_rules[]? | select(.type == "wait_timer") | .wait_timer] | max // 0') || TIMER=""
+        if [ -z "${TIMER}" ]; then
+          echo "::warning::Could not read the keep-alive environment; leaving the next run to the schedule."
+          exit 0
+        fi
+        if [ "${TIMER}" -lt "${KEEP_ALIVE_MINUTES}" ]; then
+          echo "::warning::The keep-alive environment waits ${TIMER} minutes, less than keep-alive-minutes (${KEEP_ALIVE_MINUTES}); leaving the next run to the schedule."
+          exit 0
+        fi
+
+        LATEST=$(gh run list --repo "${{ github.repository }}" --workflow keep-alive.yml --limit 1 --json status,createdAt \
+          --jq '.[0] // empty | "\(.status) \(.createdAt)"') || {
+          echo "::warning::Could not list keep-alive.yml runs; leaving the next run to the schedule."
+          exit 0
+        }
+        if [ -n "${LATEST}" ]; then
+          read -r STATUS CREATED <<< "${LATEST}"
+          if [ "${STATUS}" != "completed" ]; then
+            echo "A keep-alive run queued at ${CREATED} is still counting down; it starts the next update."
+            exit 0
+          fi
+          AGE=$((($(date -u +%s) - $(date -u -d "${CREATED}" +%s)) / 60))
+          if [ "${AGE}" -lt "${KEEP_ALIVE_MINUTES}" ]; then
+            echo "::warning::The last keep-alive run was queued only ${AGE} minutes ago, so its timer did not hold; leaving the next run to the schedule."
+            exit 0
+          fi
+        fi
+
+        if gh workflow run keep-alive.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"; then
+          echo "Queued keep-alive.yml: the next update starts in about ${TIMER} minutes unless something starts one sooner."
+        else
+          echo "::warning::Could not queue keep-alive.yml; the schedule will start the next run instead."
         fi
 
     # GitHub refuses a push carrying any file over 100 MiB, after the whole run's work is done. The

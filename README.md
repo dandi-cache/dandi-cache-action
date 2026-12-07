@@ -39,7 +39,7 @@ jobs:
     # So a hung network read cannot burn a full six hours.
     timeout-minutes: 330
     steps:
-      - uses: dandi-cache/dandi-cache-action@v8
+      - uses: dandi-cache/dandi-cache-action@v9
         with:
           token: ${{ secrets._GITHUB_API_KEY }}
           testing: ${{ inputs.testing || false }}
@@ -50,12 +50,13 @@ jobs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `token` | *required* | Checks out the repository, pushes the results, reads the runtime image, and queues the next run. Needs `contents: write` and `actions: write` on the cache, and `read:packages`. |
+| `token` | *required* | Checks out the repository, pushes the results, reads the runtime image, and queues the next run or keep-alive. Needs `contents: write` and `actions: write` on the cache, and `read:packages`. |
 | `operation` | `update` | Which entry point from the cache's `[operations]` table to run. |
 | `testing` | `false` | Process a handful of items into `testing_`-prefixed files, leaving the cache untouched. |
 | `limit` | *the cache's* | Cap on new items processed this run. |
 | `image` | *the cache's* | Runtime image; empty uses the one `cache.toml` declares. |
 | `chain` | `true` | Queue the next run when an update ends with backlog left and made progress. `false` leaves it to the schedule. |
+| `keep-alive-minutes` | empty | Start the next update about this many minutes after this one when nothing else will. Needs the setup below. Empty leaves it to the schedule. |
 | `mail-username` / `mail-password` | empty | SMTP credentials for the notifications: a failed run, and a file past 80% of GitHub's 100 MiB limit on `derivatives` or `dist` (sent even when the run succeeds). Empty sends no mail. |
 | `notify-to` | `cody.c.baker.phd@gmail.com` | Who to notify. |
 
@@ -83,6 +84,83 @@ A dispatch the token is not allowed to make is a warning, not a failed update, a
 A queued run is skipped only when a run that *started* after it was queued has since succeeded, since that run read everything it would have.
 Until `@v5` it was skipped when any run *finished* after it was queued, which skipped exactly the run that should follow a long one: the run it waited behind had left the rest of the backlog.
 
+### Runs keep coming when the scheduler does not
+
+Since 2026-12-02 GitHub has left a day and more between a cache's scheduled runs, whatever its cron asks for.
+A dispatched run is not held back that way.
+Chaining covers a cache with a backlog, but a cache that has caught up still waits for the schedule to notice new data.
+`keep-alive-minutes` makes such a cache dispatch its next update itself, about that many minutes later.
+
+A run cannot dispatch another with a delay, and a runner that sleeps out the interval holds a job slot for nothing.
+So the wait is left to an environment's wait timer.
+A job that references an environment with a wait timer is held that long before it is sent to a runner, and GitHub does not bill the wait.
+The cache adds three things.
+
+1. A `keep-alive` environment with a wait timer of the interval, in the repository's settings under Environments, or as an administrator:
+
+   ```bash
+   gh api --method PUT repos/OWNER/CACHE/environments/keep-alive -F wait_timer=60
+   ```
+
+2. A `keep-alive.yml` workflow, whose one job waits out that timer and then dispatches `update.yml`:
+
+   ```yaml
+   name: Keep alive
+
+   on:
+     workflow_dispatch:
+
+   permissions: {}
+
+   # Its own group, never the update's: a keep-alive waiting out its timer must not hold up an
+   # update, nor be cancelled by one.
+   concurrency:
+     group: ${{ github.workflow }}
+     cancel-in-progress: false
+
+   jobs:
+     QueueUpdate:
+       runs-on: ubuntu-latest
+       environment:
+         name: keep-alive
+         deployment: false
+       permissions:
+         actions: write
+       timeout-minutes: 5
+       steps:
+         - uses: dandi-cache/dandi-cache-action/queue-update@v9
+           with:
+             token: ${{ github.token }}
+   ```
+
+3. `keep-alive-minutes` on the update, no longer than the timer:
+
+   ```yaml
+         - uses: dandi-cache/dandi-cache-action@v9
+           with:
+             token: ${{ secrets._GITHUB_API_KEY }}
+             keep-alive-minutes: 60
+   ```
+
+When an update succeeds on the default branch and neither chained nor found a run already waiting, it dispatches `keep-alive.yml`.
+That run waits out the timer, then dispatches `update.yml`, which does the same when it finishes.
+Runs therefore start about the interval plus one update apart, and the cron stays as the fallback that restarts the loop.
+`deployment: false` keeps the waits out of the repository's deployment history, and the timer still applies with it.
+Wait timers are available on public repositories on every plan.
+
+It cannot run away.
+
+- At most one keep-alive is outstanding, and the chain and the keep-alive leave each other's runs alone.
+- None is queued within `keep-alive-minutes` of the last, so a timer that was removed or shortened cannot make it spin.
+- The timer is checked before each dispatch, since a job that names an environment which does not exist creates it with no timer.
+- A failed update, a failed keep-alive, or a run on another branch queues nothing, so the loop stops until the schedule or a person starts the next update.
+- `queue-update` dispatches nothing while another run of the repository is waiting, because a new pending run would cancel it.
+- Each refusal on the update's side is a warning, not a failed update.
+
+A value under 15 minutes is refused.
+Starting updates from outside GitHub, as [qualifying-aind-content-ids#85](https://github.com/dandi-cache/qualifying-aind-content-ids/issues/85) proposes, works alongside this.
+An update dispatched from outside that finds a keep-alive counting down queues no second one.
+
 ### `dist` is published by `dist-bundle-action`
 
 The pipeline stages the `dist` content, each declared output compressed beside `dataset_description.json`, and [`CodyCBakerPhD/dist-bundle-action`](https://github.com/CodyCBakerPhD/dist-bundle-action) publishes it with its `files` format.
@@ -100,7 +178,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: dandi-cache/dandi-cache-action/build-and-publish-image@v8
+      - uses: dandi-cache/dandi-cache-action/build-and-publish-image@v9
         with:
           token: ${{ secrets._GITHUB_API_KEY }}
           mail-username: ${{ secrets.MAIL_USERNAME }}
@@ -129,10 +207,20 @@ Now a tag on ghcr only ever names an image that passed, and a failed build leave
 | `target` | empty | Build stage, for a multi-stage Dockerfile. |
 | `mail-username` / `mail-password` / `notify-to` | as above | The failure notification. |
 
+## `dandi-cache/dandi-cache-action/queue-update` — dispatch the next update
+
+The keep-alive's second half, used only by a cache's `keep-alive.yml` as shown above.
+It dispatches `update.yml` on the run's own ref, unless another run of the repository is already waiting, since a new pending run would cancel that one.
+A run that is executing is no obstacle, because the new one waits behind it.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `token` | *required* | Dispatches the update. The job's `github.token` with `actions: write` is enough, since a `workflow_dispatch` it sends still starts a run. |
+
 ## Why a repository of its own
 
 These are *referenced*, not copied: a cache says `uses:` and gets exactly the tree the tag it pins was frozen at, so what a cache runs is decided by one line in its own workflow rather than by whatever landed here since.
 A release freezes its tag, so adopting a newer one is a deliberate edit in the cache; the trade is that nothing here can change under a cache that has not asked for it.
-Keeping them apart from the library means they are versioned by their own interface — the inputs above — rather than by the library's release cadence, and a cache can pin `@v8` while tracking the image separately.
+Keeping them apart from the library means they are versioned by their own interface — the inputs above — rather than by the library's release cadence, and a cache can pin `@v9` while tracking the image separately.
 
 The [cache template](https://github.com/dandi-cache/cache-template) is the other side of that line: what it holds is copied once when a cache is generated, and owned by the cache from then on.

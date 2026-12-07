@@ -1,0 +1,46 @@
+name: DANDI Cache Queue Update
+description: Dispatch a DANDI cache's update workflow, unless a run that would be cancelled by it is already waiting.
+author: DANDI Cache
+
+branding:
+  icon: clock
+  color: blue
+
+# The second half of the keep-alive. The update action dispatches the cache's `keep-alive.yml`, whose
+# one job waits out the `keep-alive` environment's timer and then runs this. The timer is what spaces
+# the runs, so this only decides whether to dispatch, and does it.
+
+inputs:
+  token:
+    description: >-
+      Token that dispatches the update. The job's own `github.token` will do, with `actions: write`,
+      since a `workflow_dispatch` it sends still starts a run.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # A run that is already waiting goes next anyway, and in a concurrency group a new pending run
+    # would cancel it. When it is an update, it queues the next keep-alive as it finishes. When it is
+    # not, the loop ends here and the schedule starts the next update. A run that is executing is no
+    # obstacle, since the new one waits behind it. Other keep-alive runs are left out, because they
+    # have a concurrency group of their own.
+    #
+    # A dispatch that fails fails this run, which is the only thing it does. That also ends the loop,
+    # so the schedule starts the next update instead.
+    - name: Dispatch the update unless a run is already waiting
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        WORKFLOW_REF: ${{ github.workflow_ref }}
+      run: |
+        OWN_PATH=".github/workflows/$(basename "${WORKFLOW_REF%%@*}")"
+        WAITING=$(gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
+          --jq "[.workflow_runs[] | select(.status == \"queued\" or .status == \"pending\" or .status == \"waiting\" or .status == \"requested\")
+            | select(.path != \"${OWN_PATH}\")] | length")
+        if [ "${WAITING}" -gt 0 ]; then
+          echo "${WAITING} run(s) of this repository already waiting; the update that follows queues the next keep-alive."
+          exit 0
+        fi
+        gh workflow run update.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
+        echo "Queued the next update.yml run."
