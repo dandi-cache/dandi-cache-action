@@ -94,6 +94,16 @@ runs:
         cache-from: type=gha
         cache-to: type=gha,mode=max
 
+    - name: Report the dandi-cache-utils version the image carries
+      shell: bash
+      # The build log names only the base image's digest, which says nothing about which library a
+      # cache was built on. Informational only, so it never fails the build. The checks below do that.
+      run: |
+        IMAGE=$(printf '%s' "${{ steps.tags.outputs.list }}" | cut -d, -f1)
+        VERSION=$(docker run --rm "${IMAGE}" \
+          python -c 'import importlib.metadata as m; print(m.version("dandi-cache-utils"))') || VERSION=unknown
+        echo "dandi-cache-utils ${VERSION}"
+
     - name: Check the image carries the shared pipeline
       shell: bash
       # A cache image must be built FROM the dandi-cache-utils base, because the update extracts
