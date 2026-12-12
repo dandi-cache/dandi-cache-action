@@ -39,7 +39,7 @@ jobs:
     # So a hung network read cannot burn a full six hours.
     timeout-minutes: 330
     steps:
-      - uses: dandi-cache/dandi-cache-action@v9
+      - uses: dandi-cache/dandi-cache-action@v10
         with:
           token: ${{ secrets._GITHUB_API_KEY }}
           testing: ${{ inputs.testing || false }}
@@ -131,7 +131,7 @@ The cache adds three things.
          actions: write
        timeout-minutes: 5
        steps:
-         - uses: dandi-cache/dandi-cache-action/queue-update@v9
+         - uses: dandi-cache/dandi-cache-action/queue-update@v10
            with:
              token: ${{ github.token }}
    ```
@@ -139,7 +139,7 @@ The cache adds three things.
 3. `keep-alive-minutes` on the update, no longer than the timer:
 
    ```yaml
-         - uses: dandi-cache/dandi-cache-action@v9
+         - uses: dandi-cache/dandi-cache-action@v10
            with:
              token: ${{ secrets._GITHUB_API_KEY }}
              keep-alive-minutes: 60
@@ -181,7 +181,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: dandi-cache/dandi-cache-action/build-and-publish-image@v9
+      - uses: dandi-cache/dandi-cache-action/build-and-publish-image@v10
         with:
           token: ${{ secrets._GITHUB_API_KEY }}
           mail-username: ${{ secrets.MAIL_USERNAME }}
@@ -189,6 +189,7 @@ jobs:
 ```
 
 `main` publishes `:latest` and the commit SHA; another branch publishes `dev-<branch>` and the SHA, so an environment change can be tested without overwriting `:latest`; a pull request only builds.
+Once built, it logs the `dandi-cache-utils` version the image carries, which the base image's digest alone does not say, and never fails on it.
 The build then checks that the image really was built `FROM` the shared base, because the update extracts the orchestration from it at run time — catching a Dockerfile that is not, here rather than in the cache's next scheduled update.
 
 It then checks the cache's committed `dataset_description.json` against the `cache.toml` it is rendered from, so the copy a repository carries cannot drift from the one it publishes.
@@ -224,6 +225,6 @@ A run that is executing is no obstacle, because the new one waits behind it.
 
 These are *referenced*, not copied: a cache says `uses:` and gets exactly the tree the tag it pins was frozen at, so what a cache runs is decided by one line in its own workflow rather than by whatever landed here since.
 A release freezes its tag, so adopting a newer one is a deliberate edit in the cache; the trade is that nothing here can change under a cache that has not asked for it.
-Keeping them apart from the library means they are versioned by their own interface — the inputs above — rather than by the library's release cadence, and a cache can pin `@v9` while tracking the image separately.
+Keeping them apart from the library means they are versioned by their own interface — the inputs above — rather than by the library's release cadence, and a cache can pin `@v10` while tracking the image separately.
 
 The [cache template](https://github.com/dandi-cache/cache-template) is the other side of that line: what it holds is copied once when a cache is generated, and owned by the cache from then on.
