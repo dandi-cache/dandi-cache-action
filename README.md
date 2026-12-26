@@ -67,6 +67,10 @@ A cache with a second entry point adds a second job passing `operation:`.
 The notifications name the archive the cache describes, `EMBER Cache` for one whose `cache.toml` sets `archive = "ember"`, and `DANDI Cache` otherwise.
 The image build's failure notification does the same.
 
+The notification for a failed update quotes the error that ended the run.
+When that error is an outage at GitHub or another service the run depends on, the subject and the first line say so and that there is nothing to do.
+Anything unclear is reported as an ordinary failure.
+
 ### Runs follow each other while a backlog remains
 
 GitHub delays and drops scheduled runs under load, so a cache with a backlog used to sit idle for hours between runs whatever its cron asked for.
