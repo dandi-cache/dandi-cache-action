@@ -162,7 +162,7 @@ runs:
         IMAGE: ${{ steps.image.outputs.reference }}
       run: |
         for attempt in 1 2 3 4 5; do
-          if docker pull "${IMAGE}"; then
+          if docker pull "${IMAGE}" 2>&1 | tee "${RUNNER_TEMP}/pull-output.log"; then
             break
           fi
           if [ "${attempt}" = 5 ]; then
@@ -196,7 +196,10 @@ runs:
         DANDI_CACHE_UTILS_DIR: ${{ steps.pipeline.outputs.directory }}
         # The pipeline stages `dist` and the next step publishes it.
         PUBLISH_DIST: "false"
-      run: bash "${{ steps.pipeline.outputs.directory }}/src/dandi_cache_utils/pipeline/update_pipeline.sh"
+      # Kept in a file as well, since a later step cannot read the job's own log.
+      run: >-
+        bash "${{ steps.pipeline.outputs.directory }}/src/dandi_cache_utils/pipeline/update_pipeline.sh"
+        2>&1 | tee "${RUNNER_TEMP}/update-output.log"
 
     # The staged directory holds exactly what the pipeline used to push itself: each declared output,
     # compressed, beside `dataset_description.json`. The `files` format publishes them as they are, as
@@ -407,6 +410,100 @@ runs:
           ${{ steps.run.outputs.size-warnings }}${{ steps.run.outputs.dist-size-warnings }}
           Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
+    # The mail says what failed, so that an outage at GitHub can be told from a broken cache without
+    # opening the run. Only the error that ended the run is read, since a retry that recovered leaves
+    # the same words earlier in the log. It counts as an outage only when that error is a server
+    # error, throttling or an unreachable host. Anything unclear is reported as an ordinary failure.
+    #
+    # The runner masks secrets in its log and not in a file, so the token is taken out here.
+    - name: Summarize the failure for the notification
+      id: failure
+      if: ${{ failure() && inputs.mail-username != '' }}
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        PULL_OUTCOME: ${{ steps.pipeline.outcome }}
+        RUN_OUTCOME: ${{ steps.run.outcome }}
+      run: |
+        python3 - <<'PYTHON' || echo "::warning::Could not summarize the failure; the notification only links the run."
+        import os
+        import pathlib
+        import re
+
+        SERVICES = {
+            r"raw\.githubusercontent\.com|github\.com|ghcr\.io|githubusercontent\.com": "GitHub",
+            r"amazonaws\.com": "Amazon S3",
+            r"dandiarchive\.org": "the DANDI archive",
+            r"emberarchive\.org": "the EMBER archive",
+        }
+        ERROR_LINE = re.compile(r"(ERROR:|\[ERROR\s*\]|fatal:|error:|Error response from daemon:)", re.ASCII)
+        EXCEPTION_LINE = re.compile(r"[A-Za-z_][\w.]*(: |$)")
+        PROGRESS_LINE = re.compile(r"\d{4}-\d\d-\d\dT\S+Z [A-Z]+ |.*== Command start")
+        SERVER_ERROR = re.compile(
+            r"HTTP Error (5\d\d|429)|returned error: (5\d\d|429)|HTTP status:? (5\d\d|429)|\b50[234] (Bad Gateway|Service "
+            r"Unavailable|Gateway Time-?out)|Backend\.max_conn|\b(5\d\d|429) (Server|Client) Error|toomanyrequests"
+        )
+        UNREACHABLE = re.compile(
+            r"Could not resolve host|name resolution|Failed to connect|Connection (timed out|refused|reset)|"
+            r"timed out|i/o timeout|TLS handshake timeout",
+            re.IGNORECASE,
+        )
+
+        def ending_error(text):
+            """The line naming the error that ended the output, or None."""
+            errors = []
+            in_traceback = False
+            for line in text.splitlines():
+                if PROGRESS_LINE.match(line):
+                    # The run carried on, so nothing before this line is what ended it. A run killed
+                    # for its memory prints no error, and must not be put down to an earlier one.
+                    errors.clear()
+                    in_traceback = False
+                elif line.startswith("Traceback (most recent call last):"):
+                    in_traceback = True
+                elif in_traceback and EXCEPTION_LINE.match(line):
+                    errors.append(line)
+                    in_traceback = False
+                elif ERROR_LINE.match(line):
+                    errors.append(line)
+            # A retry loop's last word is that it gave up. What it gave up on is the line before.
+            while len(errors) > 1 and re.search(r"failed after \d+ attempts", errors[-1]):
+                errors.pop()
+            return errors[-1].strip() if errors else None
+
+        temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
+        if os.environ["PULL_OUTCOME"] == "failure":
+            log = temporary / "pull-output.log"
+        elif os.environ["RUN_OUTCOME"] == "failure":
+            log = temporary / "update-output.log"
+        else:
+            log = None
+        error = ending_error(log.read_text(errors="replace")) if log is not None and log.is_file() else None
+
+        note = ""
+        if error is None:
+            summary = "The run failed, and its cause could not be read automatically."
+        else:
+            service = next((name for hosts, name in SERVICES.items() if re.search(hosts, error)), None)
+            if SERVER_ERROR.search(error) or (service and UNREACHABLE.search(error)):
+                label = service or "an outside service"
+                note = f" ({service or 'service'} outage, nothing to do)"
+                summary = (
+                    f"This looks like an outage at {label}, not a problem with the cache. There is nothing for you to do. "
+                    "The next scheduled run tries again on its own, and runs may keep failing until the outage ends."
+                )
+            else:
+                summary = "The run failed with the error below, which does not look like an outage elsewhere."
+            error = re.sub(r"://[^/\s@]+@", "://", error)
+            if os.environ["TOKEN"]:
+                error = error.replace(os.environ["TOKEN"], "***")
+            summary += f"\n\nError: {error[:500]}"
+
+        with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+            delimiter = f"END_{os.urandom(8).hex()}"
+            file.write(f"note={note}\nsummary<<{delimiter}\n{summary}\n{delimiter}\n")
+        PYTHON
+
     # Inside the action rather than in every cache's workflow: an update that fails silently at
     # 03:00 is one nobody finds until a consumer notices stale data. Supplying no SMTP username
     # turns it off.
@@ -418,7 +515,10 @@ runs:
         server_port: 465
         username: ${{ inputs.mail-username }}
         password: ${{ inputs.mail-password }}
-        subject: "CI Failure: ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.event.repository.name }} (${{ inputs.operation }})"
+        subject: "CI Failure${{ steps.failure.outputs.note }}: ${{ steps.archive.outputs.label || 'DANDI' }} Cache: ${{ github.event.repository.name }} (${{ inputs.operation }})"
         to: ${{ inputs.notify-to }}
         from: ${{ steps.archive.outputs.label || 'DANDI' }} Cache <dandi-cache@users.noreply.github.com>
-        body: "Please check the latest run of the ${{ steps.archive.outputs.label || 'DANDI' }} Cache ${{ inputs.operation }}: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        body: |
+          ${{ steps.failure.outputs.summary || 'The run failed.' }}
+
+          ${{ steps.archive.outputs.label || 'DANDI' }} Cache ${{ inputs.operation }} run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

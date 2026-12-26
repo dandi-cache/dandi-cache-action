@@ -629,3 +629,133 @@ def test_every_notification_follows_the_archive(action: str) -> None:
         for field in ("subject", "from", "body"):
             assert "DANDI Cache" not in mail["with"][field], (mail["name"], field)
         assert "steps.archive.outputs.label" in mail["with"]["subject"]
+
+
+_FAILURE_STEP_NAME = "Summarize the failure for the notification"
+_TRACEBACK = """[INFO] == Command start (output follows) =====
+2026-12-26T10:38:34Z INFO Update example (base directory /tmp).
+Traceback (most recent call last):
+  File "/workspace/code/update.py", line 86, in <module>
+    main()
+    ~~~~^^
+{error}
+[INFO] == Command exit (modification check follows) =====
+run(error): /home/runner/work/_temp/derivatives-dataset (dataset) [docker run --rm ...]
+action summary:
+  run (error: 1)
+"""
+_GIT_503 = "fatal: unable to access 'https://x-access-token:s3cret@github.com/a/b.git/': The requested URL returned error: 503"
+
+
+def _summarize(tmp_path: pathlib.Path, *, log: str | None, failed: str = "run") -> str:
+    if log is not None:
+        (tmp_path / f"{'pull' if failed == 'pull' else 'update'}-output.log").write_text(log)
+    _, output = _run_step(
+        _FAILURE_STEP_NAME,
+        tmp_path,
+        {
+            "RUNNER_TEMP": str(tmp_path),
+            "TOKEN": "s3cret",
+            "PULL_OUTCOME": "failure" if failed == "pull" else "success",
+            "RUN_OUTCOME": "failure" if failed == "run" else "skipped",
+        },
+    )
+    return output
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize(
+    ("failed", "log", "service"),
+    [
+        pytest.param(
+            "run",
+            _TRACEBACK.format(error="urllib.error.HTTPError: HTTP Error 503: Backend.max_conn reached"),
+            None,
+            id="bare-503",
+        ),
+        pytest.param(
+            "run",
+            _TRACEBACK.format(
+                error="ConnectionError: GitHub's raw file service did not serve https://raw.githubusercontent.com/a/b "
+                "in 5 attempts over 30 seconds (<urlopen error [Errno -3] Temporary failure in name resolution>)."
+            ),
+            "GitHub",
+            id="raw-files-unreachable",
+        ),
+        pytest.param(
+            "run",
+            f"{_GIT_503}\nERROR: 'git clone derivatives' failed after 5 attempts.\n",
+            "GitHub",
+            id="clone-gave-up",
+        ),
+        pytest.param(
+            "pull",
+            'Error response from daemon: Get "https://ghcr.io/v2/": net/http: TLS handshake timeout\n',
+            "GitHub",
+            id="image-pull",
+        ),
+    ],
+)
+def test_an_outage_is_named_in_the_notification(
+    tmp_path: pathlib.Path, failed: str, log: str, service: str | None
+) -> None:
+    output = _summarize(tmp_path, log=log, failed=failed)
+
+    assert f"note= ({service or 'service'} outage, nothing to do)\n" in output
+    assert f"an outage at {service or 'an outside service'}, not a problem with the cache" in output
+    assert "Error: " in output
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize(
+    ("failed", "log", "expected"),
+    [
+        pytest.param("run", _TRACEBACK.format(error="KeyError: 'arrays'"), "Error: KeyError: 'arrays'", id="a-bug"),
+        pytest.param(
+            "run",
+            _TRACEBACK.format(error="TimeoutError: The read operation timed out"),
+            "Error: TimeoutError",
+            id="a-timeout-of-nothing-named",
+        ),
+        pytest.param(
+            "run",
+            f"{_GIT_503}\nWARNING: 'git clone derivatives' failed (attempt 1/5); retrying in 5s.\n"
+            "2026-12-26T10:38:34Z INFO Processing 83 items (0 already recorded).\n",
+            "could not be read automatically",
+            id="killed-after-a-recovered-retry",
+        ),
+        pytest.param("run", None, "could not be read automatically", id="no-log"),
+        pytest.param("neither", None, "could not be read automatically", id="another-step-failed"),
+    ],
+)
+def test_anything_else_is_reported_as_an_ordinary_failure(
+    tmp_path: pathlib.Path, failed: str, log: str | None, expected: str
+) -> None:
+    """Calling a broken cache an outage would tell its maintainer to ignore it."""
+    output = _summarize(tmp_path, log=log, failed=failed)
+
+    assert "note=\n" in output
+    assert expected in output
+    assert "nothing for you to do" not in output
+
+
+@pytest.mark.ai_generated
+def test_the_notification_never_carries_the_token(tmp_path: pathlib.Path) -> None:
+    """The runner masks secrets in its log, not in a file or a mail."""
+    output = _summarize(tmp_path, log=f"{_GIT_503}\nfatal: bad token s3cret, returned error: 503\n")
+    assert "bad token ***" in output
+
+    output = _summarize(tmp_path, log=f"{_GIT_503}\n")
+    assert "https://github.com/a/b.git/" in output
+    assert "s3cret" not in output
+
+
+@pytest.mark.ai_generated
+def test_the_failure_notification_uses_the_summary() -> None:
+    names = [step.get("name") for step in yaml.safe_load((_REPOSITORY_ROOT / "action.yml").read_text())["runs"]["steps"]]
+    mail = _update_step("Notify on failure")["with"]
+
+    assert names.index("Notify on failure") > names.index(_FAILURE_STEP_NAME)
+    assert "steps.failure.outputs.note" in mail["subject"]
+    assert "steps.failure.outputs.summary ||" in mail["body"]
+    assert _update_step("Run the update with provenance")["run"].endswith('2>&1 | tee "${RUNNER_TEMP}/update-output.log"')
